@@ -296,17 +296,44 @@ namespace MoreZoneBlocks.Tests
             bool hasSimStepTranspiler = false;
             bool hasAwakeTranspiler = false;
             bool hasCheckLimitsTranspiler = false;
+            bool hasSerializeTranspiler = false;
+            bool hasDeserializeTranspiler = false;
+            bool hasSimSerializePrefix = false;
+            bool hasSimSerializeFinalizer = false;
 
             foreach (var m in zonePatchesType.Methods)
             {
                 if (m.Name == "ZoneManager_SimulationStepImpl_Transpiler") hasSimStepTranspiler = true;
                 if (m.Name == "ZoneManager_Awake_Transpiler") hasAwakeTranspiler = true;
                 if (m.Name == "ZoneManager_CheckLimits_Transpiler") hasCheckLimitsTranspiler = true;
+                if (m.Name == "ZoneManager_Data_Serialize_Transpiler") hasSerializeTranspiler = true;
+                if (m.Name == "ZoneManager_Data_Deserialize_Transpiler") hasDeserializeTranspiler = true;
+                if (m.Name == "SimulationManager_Data_Serialize_Prefix") hasSimSerializePrefix = true;
+                if (m.Name == "SimulationManager_Data_Serialize_Finalizer") hasSimSerializeFinalizer = true;
             }
 
             Assert(hasSimStepTranspiler, "ZonePatches contains ZoneManager_SimulationStepImpl_Transpiler");
             Assert(hasAwakeTranspiler, "ZonePatches contains ZoneManager_Awake_Transpiler");
             Assert(hasCheckLimitsTranspiler, "ZonePatches contains ZoneManager_CheckLimits_Transpiler");
+            Assert(hasSerializeTranspiler, "ZonePatches contains ZoneManager_Data_Serialize_Transpiler");
+            Assert(hasDeserializeTranspiler, "ZonePatches contains ZoneManager_Data_Deserialize_Transpiler");
+            Assert(hasSimSerializePrefix, "ZonePatches contains SimulationManager_Data_Serialize_Prefix");
+            Assert(hasSimSerializeFinalizer, "ZonePatches contains SimulationManager_Data_Serialize_Finalizer");
+
+            // Inspect methods inside SaveSanitizer
+            var saveSanitizerType = assembly.MainModule.GetType("MoreZoneBlocks.SaveSanitizer");
+            bool hasClampSerialize = false;
+            bool hasResolveDeserialize = false;
+            bool hasDetectStreamCount = false;
+            foreach (var m in saveSanitizerType.Methods)
+            {
+                if (m.Name == "ClampSerializeBlockCount") hasClampSerialize = true;
+                if (m.Name == "ResolveDeserializeBlockCount") hasResolveDeserialize = true;
+                if (m.Name == "DetectBlockStreamCount") hasDetectStreamCount = true;
+            }
+            Assert(hasClampSerialize, "SaveSanitizer contains ClampSerializeBlockCount");
+            Assert(hasResolveDeserialize, "SaveSanitizer contains ResolveDeserializeBlockCount");
+            Assert(hasDetectStreamCount, "SaveSanitizer contains DetectBlockStreamCount");
 
             // Inspect methods inside LoopGuardPatches
             var loopGuardType = assembly.MainModule.GetType("MoreZoneBlocks.LoopGuardPatches");

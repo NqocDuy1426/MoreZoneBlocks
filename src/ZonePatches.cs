@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Reflection.Emit;
 using ColossalFramework;
+using ColossalFramework.IO;
 using HarmonyLib;
 
 namespace MoreZoneBlocks
@@ -16,13 +17,19 @@ namespace MoreZoneBlocks
                 Log.Info("Applying core ZoneManager & Serialization patches...");
 
                 // 1. Serialization lifecycle hooks
+                MethodInfo simSerialize = typeof(SimulationManager.Data).GetMethod("Serialize", BindingFlags.Public | BindingFlags.Instance);
+                MethodInfo simSerializePrefix = typeof(ZonePatches).GetMethod(nameof(SimulationManager_Data_Serialize_Prefix), BindingFlags.Public | BindingFlags.Static);
+                MethodInfo simSerializeFinalizer = typeof(ZonePatches).GetMethod(nameof(SimulationManager_Data_Serialize_Finalizer), BindingFlags.Public | BindingFlags.Static);
+                harmony.Patch(simSerialize, prefix: new HarmonyMethod(simSerializePrefix), finalizer: new HarmonyMethod(simSerializeFinalizer));
+
                 MethodInfo netSerialize = typeof(NetManager.Data).GetMethod("Serialize", BindingFlags.Public | BindingFlags.Instance);
                 MethodInfo netSerializePrefix = typeof(ZonePatches).GetMethod(nameof(NetManager_Data_Serialize_Prefix), BindingFlags.Public | BindingFlags.Static);
                 harmony.Patch(netSerialize, prefix: new HarmonyMethod(netSerializePrefix));
 
                 MethodInfo zoneSerialize = typeof(ZoneManager.Data).GetMethod("Serialize", BindingFlags.Public | BindingFlags.Instance);
                 MethodInfo zoneSerializePostfix = typeof(ZonePatches).GetMethod(nameof(ZoneManager_Data_Serialize_Postfix), BindingFlags.Public | BindingFlags.Static);
-                harmony.Patch(zoneSerialize, postfix: new HarmonyMethod(zoneSerializePostfix));
+                MethodInfo zoneSerializeTranspiler = typeof(ZonePatches).GetMethod(nameof(ZoneManager_Data_Serialize_Transpiler), BindingFlags.Public | BindingFlags.Static);
+                harmony.Patch(zoneSerialize, postfix: new HarmonyMethod(zoneSerializePostfix), transpiler: new HarmonyMethod(zoneSerializeTranspiler));
 
                 MethodInfo zoneDeserialize = typeof(ZoneManager.Data).GetMethod("Deserialize", BindingFlags.Public | BindingFlags.Instance);
                 MethodInfo zoneDeserializePrefix = typeof(ZonePatches).GetMethod(nameof(ZoneManager_Data_Deserialize_Prefix), BindingFlags.Public | BindingFlags.Static);
@@ -63,6 +70,18 @@ namespace MoreZoneBlocks
         // SERIALIZATION HOOKS
         // ====================================================================
 
+        public static void SimulationManager_Data_Serialize_Prefix()
+        {
+            // Mask segment pointers >= 49152 BEFORE both ZoneManager (runs first) and NetManager (runs later) serialize.
+            SaveSanitizer.SanitizeHighSegmentBlockPointers();
+        }
+
+        public static void SimulationManager_Data_Serialize_Finalizer()
+        {
+            // Always unmask segment pointers back in RAM once SimulationManager serialization finishes.
+            SaveSanitizer.RestoreSegmentPointersInRam();
+        }
+
         public static void NetManager_Data_Serialize_Prefix()
         {
             SaveSanitizer.SanitizeHighSegmentBlockPointers();
@@ -70,7 +89,7 @@ namespace MoreZoneBlocks
 
         public static void ZoneManager_Data_Serialize_Postfix()
         {
-            SaveSanitizer.PersistSidecarDataAndRestorePointers();
+            SaveSanitizer.PersistSidecarDataOnly();
         }
 
         public static void ZoneManager_Data_Deserialize_Prefix()
@@ -80,53 +99,98 @@ namespace MoreZoneBlocks
 
         public static void ZoneManager_Data_Deserialize_Postfix()
         {
-            // Expand buffer to 64K immediately so no subsequent deserialization step sees 48K
+            // Keep 64K buffer active and rebuild free list across [1..65535] so any unused high slots
+            // (when a 48K main stream was loaded) are properly indexed before AfterDeserialize.
             ZoneManager zm = Singleton<ZoneManager>.instance;
             if (zm != null)
             {
                 ZoneCustomizer.EnsureExpanded(zm);
+                ZoneCustomizer.RebuildFreeList(zm.m_blocks);
+                ZoneCustomizer.UpdateBlockCount(zm);
             }
         }
 
         public static void ZoneManager_Data_AfterDeserialize_Postfix()
         {
-            // Restore sidecar blocks and NetSegment mappings after all essential scenes are loaded
+            // Restore sidecar blocks and NetSegment mappings after SimulationManager loads m_serializableDataStorage
             SaveSanitizer.RestoreSidecarData();
         }
 
         // ====================================================================
-        // ZONEMANAGER.DATA.DESERIALIZE TRANSPILER — Critical stream protection
-        // The vanilla loop reads m_blocks.m_buffer.Length iterations from the EncodedArray.
-        // After our Awake transpiler expands buffer to 65536, this causes a 461KB stream overread.
-        // Fix: Replace the first ldlen (blocks.Length) with ldc.i4 49152 so vanilla reads
-        // exactly the right number of block entries from the save stream.
+        // ZONEMANAGER.DATA.SERIALIZE TRANSPILER — Enforce Two-Stream 48K main stream
+        // Vanilla serializes blocks.Length (65,536) blocks into the main stream.
+        // Clamp loop bound to 49,152 so the vanilla stream always writes clean 48K
+        // while [49152..65535] go cleanly into MoreZoneBlocks_Extended sidecar.
+        // ====================================================================
+
+        public static IEnumerable<CodeInstruction> ZoneManager_Data_Serialize_Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            var codes = new List<CodeInstruction>(instructions);
+            MethodInfo clampMethod = typeof(SaveSanitizer).GetMethod(
+                nameof(SaveSanitizer.ClampSerializeBlockCount),
+                BindingFlags.Public | BindingFlags.Static);
+
+            bool patched = false;
+            for (int i = 0; i < codes.Count; i++)
+            {
+                if (codes[i].opcode == OpCodes.Ldlen && clampMethod != null)
+                {
+                    int insertAt = (i + 1 < codes.Count && codes[i + 1].opcode == OpCodes.Conv_I4) ? i + 2 : i + 1;
+                    codes.Insert(insertAt, new CodeInstruction(OpCodes.Call, clampMethod));
+                    patched = true;
+                    Log.Info("Transpiled ZoneManager.Data.Serialize: clamped blocks.Length -> <= 49152 (Two-Stream safe) ✓");
+                    break;
+                }
+            }
+
+            if (!patched)
+            {
+                Log.Warning("ZoneManager.Data.Serialize transpiler: could not find ldlen for blocks.Length!");
+            }
+
+            return codes;
+        }
+
+        // ====================================================================
+        // ZONEMANAGER.DATA.DESERIALIZE TRANSPILER — Smart Stream Auto-Detection
+        // Detects at runtime whether the main stream contains 49,151 (vanilla / Two-Stream)
+        // or 65,535 (legacy unclamped 64K) block flags by verifying EndDeserialize("ZoneManager").
         // ====================================================================
 
         public static IEnumerable<CodeInstruction> ZoneManager_Data_Deserialize_Transpiler(IEnumerable<CodeInstruction> instructions)
         {
             var codes = new List<CodeInstruction>(instructions);
+            MethodInfo resolveMethod = typeof(SaveSanitizer).GetMethod(
+                nameof(SaveSanitizer.ResolveDeserializeBlockCount),
+                BindingFlags.Public | BindingFlags.Static);
+
             bool patched = false;
 
             // Find the FIRST ldlen instruction — this is blocks.Length (V_3)
-            // IL pattern: ldloc.1 → ldlen → conv.i4 → stloc.3
-            for (int i = 0; i < codes.Count; i++)
+            // Original IL: ldloc.1 → ldlen → conv.i4 → stloc.3
+            // Patched  IL: ldarg.1 (s) → ldloc.1 → ldlen → conv.i4 → call ResolveDeserializeBlockCount(s, len) → stloc.3
+            for (int i = 1; i < codes.Count; i++)
             {
-                if (codes[i].opcode == OpCodes.Ldlen)
+                if (codes[i].opcode == OpCodes.Ldlen && resolveMethod != null)
                 {
-                    // Replace:  [i-1] ldloc.1 → nop (remove array ref push)
-                    //           [i]   ldlen   → ldc.i4 49152
-                    //           [i+1] conv.i4 → nop
-                    if (i > 0)
+                    var loadArg1 = new CodeInstruction(OpCodes.Ldarg_1);
+                    if (codes[i - 1].labels != null && codes[i - 1].labels.Count > 0)
                     {
-                        codes[i - 1] = new CodeInstruction(OpCodes.Nop);
+                        loadArg1.labels.AddRange(codes[i - 1].labels);
+                        codes[i - 1].labels.Clear();
                     }
-                    codes[i] = new CodeInstruction(OpCodes.Ldc_I4, ZoneCustomizer.VANILLA_BLOCK_COUNT);
-                    if (i + 1 < codes.Count && codes[i + 1].opcode == OpCodes.Conv_I4)
+                    if (codes[i - 1].blocks != null && codes[i - 1].blocks.Count > 0)
                     {
-                        codes[i + 1] = new CodeInstruction(OpCodes.Nop);
+                        loadArg1.blocks.AddRange(codes[i - 1].blocks);
+                        codes[i - 1].blocks.Clear();
                     }
+
+                    codes.Insert(i - 1, loadArg1);
+                    // Shifted indices by +1: ldlen is now at i + 1, conv.i4 at i + 2
+                    int callInsertAt = (i + 2 < codes.Count && codes[i + 2].opcode == OpCodes.Conv_I4) ? i + 3 : i + 2;
+                    codes.Insert(callInsertAt, new CodeInstruction(OpCodes.Call, resolveMethod));
                     patched = true;
-                    Log.Info("Transpiled ZoneManager.Data.Deserialize: blocks.Length ldlen → ldc.i4 49152 ✓");
+                    Log.Info("Transpiled ZoneManager.Data.Deserialize: Smart 48K/64K stream auto-detection active ✓");
                     break; // Only replace the FIRST ldlen (blocks), not the second (zoneGrid)
                 }
             }

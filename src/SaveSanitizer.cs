@@ -4,6 +4,7 @@ using System.IO;
 using System.Reflection;
 using System.Reflection.Emit;
 using ColossalFramework;
+using ColossalFramework.IO;
 using UnityEngine;
 
 namespace MoreZoneBlocks
@@ -19,6 +20,11 @@ namespace MoreZoneBlocks
 
         private delegate void InitializeBlockInvoker(ZoneManager instance, ushort block, ref ZoneBlock data);
         private static InitializeBlockInvoker s_initializeBlock;
+
+        private static readonly FieldInfo s_serializerStreamField =
+            typeof(DataSerializer).GetField("m_stream", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        private static readonly FieldInfo s_serializerStringListField =
+            typeof(DataSerializer).GetField("m_stringList", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
 
         static SaveSanitizer()
         {
@@ -62,17 +68,18 @@ namespace MoreZoneBlocks
         private static List<SegmentBlockMapping> s_maskedSegmentPointers = new List<SegmentBlockMapping>();
         private static bool s_isMasked = false;
 
-        // Pending data loaded during Deserialize Prefix
+        // Pending state during Deserialize
         public static byte[] s_pendingSidecarBytes = null;
+        private static bool s_loadedLegacy64KFromMainStream = false;
 
         // ====================================================================
         // SAVE WORKFLOW (Sanitization during Save)
         // ====================================================================
 
         /// <summary>
-        /// Called at NetManager.Data.Serialize Prefix:
+        /// Called at SimulationManager.Data.Serialize Prefix (and NetManager.Data.Serialize Prefix fallback):
         /// Masks any NetSegment block pointer >= 49152 to 0 and records it in memory.
-        /// Guarantees the vanilla save stream only sees block IDs < 49152.
+        /// Guarantees the vanilla save stream only sees block IDs < 49152 regardless of manager order.
         /// </summary>
         public static void SanitizeHighSegmentBlockPointers()
         {
@@ -80,7 +87,6 @@ namespace MoreZoneBlocks
             {
                 if (s_isMasked)
                 {
-                    Log.Warning("SanitizeHighSegmentBlockPointers called while already masked! Skipping.");
                     return;
                 }
 
@@ -124,7 +130,7 @@ namespace MoreZoneBlocks
                 s_isMasked = true;
                 if (s_maskedSegmentPointers.Count > 0)
                 {
-                    Log.Info(string.Format("Sanitized {0} high segment block pointers before Vanilla NetManager serialize.",
+                    Log.Info(string.Format("Sanitized {0} high segment block pointers before Vanilla serialize.",
                         s_maskedSegmentPointers.Count));
                 }
             }
@@ -136,47 +142,60 @@ namespace MoreZoneBlocks
 
         /// <summary>
         /// Called at ZoneManager.Data.Serialize Postfix:
-        /// Packages extended blocks (>= 49152) and masked segment mappings into sidecar stream,
-        /// then restores original pointers in RAM.
+        /// Packages extended blocks (>= 49152) and masked segment mappings into sidecar stream.
+        /// Note: RAM pointers stay masked until SimulationManager.Data.Serialize Finalizer restores them
+        /// so NetManager.Data.Serialize (which runs after ZoneManager) also writes masked 0 pointers.
         /// </summary>
-        public static void PersistSidecarDataAndRestorePointers()
+        public static void PersistSidecarDataOnly()
         {
             try
             {
-                // 1. Serialize sidecar data
                 byte[] sidecarBytes = SerializeSidecarData();
+                SimulationManager sm = Singleton<SimulationManager>.instance;
+                if (sm == null || sm.m_serializableDataStorage == null)
+                    return;
+
                 if (sidecarBytes != null && sidecarBytes.Length > 0)
                 {
-                    SimulationManager sm = Singleton<SimulationManager>.instance;
-                    if (sm != null && sm.m_serializableDataStorage != null)
+                    sm.m_serializableDataStorage[SIDECAR_DATA_KEY] = sidecarBytes;
+                    if (sm.m_serializableDataStorage.ContainsKey(SIDECAR_DATA_KEY_128K))
                     {
-                        sm.m_serializableDataStorage[SIDECAR_DATA_KEY] = sidecarBytes;
-                        Log.Info(string.Format("Saved {0} bytes of MoreZoneBlocks sidecar data into savegame storage.",
-                            sidecarBytes.Length));
+                        sm.m_serializableDataStorage.Remove(SIDECAR_DATA_KEY_128K);
                     }
+                    Log.Info(string.Format("Saved {0} bytes of MoreZoneBlocks sidecar data into savegame storage.",
+                        sidecarBytes.Length));
                 }
                 else
                 {
-                    // No extended data, remove key if exists
-                    SimulationManager sm = Singleton<SimulationManager>.instance;
-                    if (sm != null && sm.m_serializableDataStorage != null && sm.m_serializableDataStorage.ContainsKey(SIDECAR_DATA_KEY))
+                    if (sm.m_serializableDataStorage.ContainsKey(SIDECAR_DATA_KEY))
                     {
                         sm.m_serializableDataStorage.Remove(SIDECAR_DATA_KEY);
+                    }
+                    if (sm.m_serializableDataStorage.ContainsKey(SIDECAR_DATA_KEY_128K))
+                    {
+                        sm.m_serializableDataStorage.Remove(SIDECAR_DATA_KEY_128K);
                     }
                 }
             }
             catch (Exception ex)
             {
-                Log.Exception(ex, "PersistSidecarData");
+                Log.Exception(ex, "PersistSidecarDataOnly");
+            }
+        }
+
+        public static void PersistSidecarDataAndRestorePointers()
+        {
+            try
+            {
+                PersistSidecarDataOnly();
             }
             finally
             {
-                // 2. ALWAYS Unmask in RAM
                 RestoreSegmentPointersInRam();
             }
         }
 
-        private static void RestoreSegmentPointersInRam()
+        public static void RestoreSegmentPointersInRam()
         {
             try
             {
@@ -278,47 +297,353 @@ namespace MoreZoneBlocks
         }
 
         // ====================================================================
+        // STREAM BOUNDARY & AUTO-DETECTION HELPERS (48K vs Legacy 64K)
+        // ====================================================================
+
+        public static int ClampSerializeBlockCount(int bufferLen)
+        {
+            return bufferLen < ZoneCustomizer.VANILLA_BLOCK_COUNT ? bufferLen : ZoneCustomizer.VANILLA_BLOCK_COUNT;
+        }
+
+        public static int ResolveDeserializeBlockCount(DataSerializer s, int bufferLen)
+        {
+            s_loadedLegacy64KFromMainStream = false;
+
+            if (s == null || bufferLen <= ZoneCustomizer.VANILLA_BLOCK_COUNT)
+            {
+                return Math.Min(bufferLen, ZoneCustomizer.VANILLA_BLOCK_COUNT);
+            }
+
+            if (s.version < 222u)
+            {
+                return Math.Min(bufferLen, ZoneCustomizer.VANILLA_BLOCK_COUNT);
+            }
+
+            try
+            {
+                Stream stream = s_serializerStreamField != null ? s_serializerStreamField.GetValue(s) as Stream : null;
+                if (stream == null || !stream.CanSeek)
+                {
+                    Log.Warning("ResolveDeserializeBlockCount: Stream is null or non-seekable; defaulting to 49,152.");
+                    return ZoneCustomizer.VANILLA_BLOCK_COUNT;
+                }
+
+                List<string> stringList = s_serializerStringListField != null
+                    ? s_serializerStringListField.GetValue(s) as List<string>
+                    : null;
+
+                int zoneMgrStrIdx = stringList != null ? stringList.LastIndexOf("ZoneManager") : -1;
+                int strCount = stringList != null ? stringList.Count : 0;
+
+                long savedPos = stream.Position;
+                try
+                {
+                    int detected = DetectBlockStreamCount(stream, s.version, zoneMgrStrIdx, strCount, ZoneCustomizer.VANILLA_BLOCK_COUNT);
+                    if (detected > ZoneCustomizer.VANILLA_BLOCK_COUNT && bufferLen >= detected)
+                    {
+                        s_loadedLegacy64KFromMainStream = true;
+                        Log.Info(string.Format(
+                            "Detected unclamped 64K ZoneManager main stream ({0} blocks); reading full 64K stream without truncation.",
+                            detected));
+                        return detected;
+                    }
+                    return Math.Min(detected, bufferLen);
+                }
+                finally
+                {
+                    stream.Position = savedPos;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Exception(ex, "ResolveDeserializeBlockCount");
+                return Math.Min(ZoneCustomizer.VANILLA_BLOCK_COUNT, bufferLen);
+            }
+        }
+
+        private struct StreamProbeResult
+        {
+            public bool ReachedEndTag;
+            public bool ExactZoneTagMatch;
+            public bool PlausibleNextBeginTag;
+            public long EndTagOffset;
+            public int EndTag;
+        }
+
+        public static int DetectBlockStreamCount(Stream stream, uint version, int zoneMgrStrIdx, int stringListCount, int defaultCount)
+        {
+            if (stream == null || !stream.CanSeek || version < 222u)
+            {
+                return defaultCount;
+            }
+
+            long startPos = stream.Position;
+            int payloadSize = 44 + (version >= 138u ? 8 : 0) + (version >= 4u ? 16 : 8) + (version >= 115020u ? 2 : 0);
+
+            StreamProbeResult p48 = ProbeZoneStreamEnd(stream, startPos, version, ZoneCustomizer.VANILLA_BLOCK_COUNT, payloadSize, zoneMgrStrIdx, stringListCount);
+            StreamProbeResult p64 = ProbeZoneStreamEnd(stream, startPos, version, ZoneCustomizer.EXPANDED_BLOCK_COUNT, payloadSize, zoneMgrStrIdx, stringListCount);
+
+            if (zoneMgrStrIdx >= 0)
+            {
+                bool strict48 = p48.ExactZoneTagMatch && p48.PlausibleNextBeginTag;
+                bool strict64 = p64.ExactZoneTagMatch && p64.PlausibleNextBeginTag;
+
+                if (strict64 && !strict48)
+                {
+                    return ZoneCustomizer.EXPANDED_BLOCK_COUNT;
+                }
+                if (strict48)
+                {
+                    return ZoneCustomizer.VANILLA_BLOCK_COUNT;
+                }
+                if (p64.ExactZoneTagMatch && !p48.ExactZoneTagMatch)
+                {
+                    return ZoneCustomizer.EXPANDED_BLOCK_COUNT;
+                }
+                if (p48.ExactZoneTagMatch && !p64.ExactZoneTagMatch)
+                {
+                    return ZoneCustomizer.VANILLA_BLOCK_COUNT;
+                }
+            }
+            else
+            {
+                bool plaus48 = p48.ReachedEndTag && p48.EndTag >= 0 && p48.EndTag < 256 && p48.PlausibleNextBeginTag;
+                bool plaus64 = p64.ReachedEndTag && p64.EndTag >= 0 && p64.EndTag < 256 && p64.PlausibleNextBeginTag;
+                if (plaus64 && !plaus48)
+                {
+                    return ZoneCustomizer.EXPANDED_BLOCK_COUNT;
+                }
+                if (plaus48)
+                {
+                    return ZoneCustomizer.VANILLA_BLOCK_COUNT;
+                }
+            }
+
+            return defaultCount;
+        }
+
+        private static StreamProbeResult ProbeZoneStreamEnd(
+            Stream stream,
+            long startPos,
+            uint version,
+            int candidateBlockCount,
+            int payloadSize,
+            int zoneMgrStrIdx,
+            int stringListCount)
+        {
+            StreamProbeResult result = new StreamProbeResult();
+            stream.Position = startPos;
+
+            int nonzeroCount;
+            if (!TryScanEncodedUIntFlags(stream, candidateBlockCount - 1, out nonzeroCount))
+            {
+                return result;
+            }
+
+            long blocksEndPos = stream.Position + (long)nonzeroCount * payloadSize;
+            long fixedTrailerBytes = 0;
+            if (version >= 74u) fixedTrailerBytes += 3;
+            if (version >= 168u) fixedTrailerBytes += 3;
+            if (version >= 194u) fixedTrailerBytes += 16;
+
+            if (blocksEndPos < 0 || blocksEndPos + fixedTrailerBytes >= stream.Length)
+            {
+                return result;
+            }
+
+            stream.Position = blocksEndPos + fixedTrailerBytes;
+
+            if (version >= 82u)
+            {
+                for (int i = 0; i < 11; i++)
+                {
+                    if (!TrySkipSerializedObject(stream))
+                        return result;
+                }
+            }
+            if (version >= 134u)
+            {
+                if (!TrySkipSerializedObject(stream))
+                    return result;
+            }
+            if (version >= 160u)
+            {
+                if (!TrySkipSerializedObject(stream))
+                    return result;
+            }
+
+            if (stream.Position + 2 > stream.Length)
+            {
+                return result;
+            }
+
+            result.EndTagOffset = stream.Position;
+            int b0 = stream.ReadByte();
+            int b1 = stream.ReadByte();
+            if (b0 < 0 || b1 < 0)
+            {
+                return result;
+            }
+
+            result.ReachedEndTag = true;
+            result.EndTag = (b0 << 8) | b1;
+            result.ExactZoneTagMatch = (zoneMgrStrIdx >= 0 && result.EndTag == zoneMgrStrIdx);
+
+            // Verify what immediately follows EndDeserialize("ZoneManager"):
+            // typically PropManager's BeginDeserialize (0xFE + unique string) or shared string index.
+            if (stream.Position + 2 <= stream.Length)
+            {
+                int n0 = stream.ReadByte();
+                if (n0 == 0xFE)
+                {
+                    int strLen;
+                    if (TrySkipUniqueString(stream, out strLen) && strLen >= 3 && strLen <= 128)
+                    {
+                        result.PlausibleNextBeginTag = true;
+                    }
+                }
+                else if (n0 >= 0 && n0 < 0xFE)
+                {
+                    int n1 = stream.ReadByte();
+                    if (n1 >= 0)
+                    {
+                        int nextIdx = (n0 << 8) | n1;
+                        if (stringListCount > 0 ? nextIdx < stringListCount + 16 : nextIdx < 256)
+                        {
+                            result.PlausibleNextBeginTag = true;
+                        }
+                    }
+                }
+            }
+
+            return result;
+        }
+
+        private static bool TryScanEncodedUIntFlags(Stream stream, int count, out int nonzeroCount)
+        {
+            nonzeroCount = 0;
+            int same = 0;
+            int close = 0;
+            int full = 0;
+            uint prevVal = 0;
+            int prevDelta = 0;
+
+            for (int i = 0; i < count; i++)
+            {
+                while (true)
+                {
+                    if (same > 0)
+                    {
+                        prevVal = (uint)(prevVal + prevDelta);
+                        same--;
+                        break;
+                    }
+                    if (close > 0)
+                    {
+                        int hi = stream.ReadByte();
+                        int lo = stream.ReadByte();
+                        if (hi < 0 || lo < 0) return false;
+                        short d = (short)((hi << 8) | lo);
+                        prevDelta += d;
+                        prevVal = (uint)(prevVal + prevDelta);
+                        close--;
+                        break;
+                    }
+                    if (full > 0)
+                    {
+                        int a = stream.ReadByte();
+                        int b = stream.ReadByte();
+                        int c = stream.ReadByte();
+                        int d = stream.ReadByte();
+                        if (a < 0 || b < 0 || c < 0 || d < 0) return false;
+                        uint v = (uint)((a << 24) | (b << 16) | (c << 8) | d);
+                        prevDelta = unchecked((int)(v - prevVal));
+                        prevVal = v;
+                        full--;
+                        break;
+                    }
+
+                    int tag = stream.ReadByte();
+                    if (tag < 0) return false;
+                    if (tag >= 128) same = tag - 127;
+                    else if (tag >= 64) close = tag - 63;
+                    else full = tag + 1;
+                }
+
+                if (prevVal != 0)
+                {
+                    nonzeroCount++;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool TrySkipSerializedObject(Stream stream)
+        {
+            int b0 = stream.ReadByte();
+            if (b0 < 0) return false;
+            if (b0 == 0xFF) return true; // null object reference
+            if (b0 == 0xFE)
+            {
+                // New object: ReadSharedType()
+                int t0 = stream.ReadByte();
+                if (t0 < 0) return false;
+                if (t0 == 0xFF) return true;
+                if (t0 == 0xFE)
+                {
+                    int strLen;
+                    return TrySkipUniqueString(stream, out strLen);
+                }
+                return stream.ReadByte() >= 0;
+            }
+            // Existing object index: 24-bit big-endian (b0 already read)
+            return stream.ReadByte() >= 0 && stream.ReadByte() >= 0;
+        }
+
+        private static bool TrySkipUniqueString(Stream stream, out int charCount)
+        {
+            charCount = 0;
+            int b0 = stream.ReadByte();
+            if (b0 < 0) return false;
+            if (b0 == 0xFF) return true;
+            int b1 = stream.ReadByte();
+            int b2 = stream.ReadByte();
+            if (b1 < 0 || b2 < 0) return false;
+
+            int val = (b0 << 16) | (b1 << 8) | b2;
+            bool isOneByte = (val & 0x800000) != 0;
+            charCount = val & 0x7FFFFF;
+            if (charCount > 4096) return false;
+
+            long byteLen = isOneByte ? (long)charCount : (long)charCount * 2L;
+            if (stream.Position + byteLen > stream.Length) return false;
+            stream.Position += byteLen;
+            return true;
+        }
+
+        // ====================================================================
         // LOAD WORKFLOW (Restoration during Load)
         // ====================================================================
 
         /// <summary>
         /// Called at ZoneManager.Data.Deserialize Prefix:
-        /// Loads the sidecar byte array from SimulationManager before vanilla deserialization,
-        /// and resets m_blocks to 49,152 to prevent vanilla from overreading the stream!
+        /// Allocates a clean 64K buffer so both 48K vanilla/sidecar streams and legacy unclamped 64K streams
+        /// can deserialize without stale high blocks or Array index overflow.
         /// </summary>
         public static void PrepareEarlySidecarData()
         {
             try
             {
-                Log.Info("[SaveSanitizer] PrepareEarlySidecarData CALLED!");
                 s_pendingSidecarBytes = null;
-                SimulationManager sm = Singleton<SimulationManager>.instance;
-                Log.Info("[SaveSanitizer] SimulationManager: " + (sm != null ? "OK" : "NULL") + 
-                    ", storage: " + (sm != null && sm.m_serializableDataStorage != null ? sm.m_serializableDataStorage.Count + " keys" : "NULL"));
-                if (sm != null && sm.m_serializableDataStorage != null)
-                {
-                    byte[] data;
-                    if (sm.m_serializableDataStorage.TryGetValue(SIDECAR_DATA_KEY, out data))
-                    {
-                        s_pendingSidecarBytes = data;
-                        Log.Info(string.Format("Found MoreZoneBlocks sidecar data ({0} bytes) in savegame storage.", data.Length));
-                    }
-                    else if (sm.m_serializableDataStorage.TryGetValue(SIDECAR_DATA_KEY_128K, out data))
-                    {
-                        s_pendingSidecarBytes = data;
-                        Log.Info(string.Format("Found MoreZoneBlocks 128K sidecar data ({0} bytes) in savegame storage. Backward compatible restore.", data.Length));
-                    }
-                }
+                s_loadedLegacy64KFromMainStream = false;
 
-                // CRITICAL STREAM PROTECTION:
-                // In Cities: Skylines, the main simulation stream for ZoneManager ALWAYS contains exactly 49,152 blocks.
-                // Reset m_blocks to 49,152 before deserialization so vanilla doesn't overread the stream by 16,384 elements (461 KB),
-                // which destroys stream alignment for PropManager, TreeManager, WeatherManager, etc.
                 ZoneManager zm = Singleton<ZoneManager>.instance;
                 if (zm != null)
                 {
-                    zm.m_blocks = new Array16<ZoneBlock>((uint)ZoneCustomizer.VANILLA_BLOCK_COUNT);
-                    Log.Info("ZoneManager.Data.Deserialize Prefix: Set buffer to 49,152 to protect stream alignment.");
+                    zm.m_blocks = new Array16<ZoneBlock>((uint)ZoneCustomizer.EXPANDED_BLOCK_COUNT);
+                    zm.m_updatedBlocks = new ulong[ZoneCustomizer.EXPANDED_UPDATED_BLOCKS];
+                    Log.Info("ZoneManager.Data.Deserialize Prefix: Prepared clean 64K buffer (65,536) for auto-detected stream deserialization.");
                 }
             }
             catch (Exception ex)
@@ -328,9 +653,10 @@ namespace MoreZoneBlocks
         }
 
         /// <summary>
-        /// Called at ZoneManager.Data.AfterDeserialize Postfix:
-        /// Expands memory to 65,536, restores extended blocks and segment pointers,
-        /// rebuilds spatial hash grid for extended blocks, and updates block count.
+        /// Called at ZoneManager.Data.AfterDeserialize Postfix (AFTER SimulationManager has populated m_serializableDataStorage):
+        /// Ensures 64K memory capacity, reads any sidecar data fresh from SimulationManager,
+        /// restores extended blocks and segment pointers safely without double-initializing legacy 64K blocks,
+        /// rebuilds the free list, and updates m_blockCount.
         /// </summary>
         public static void RestoreSidecarData()
         {
@@ -339,20 +665,42 @@ namespace MoreZoneBlocks
                 ZoneManager zm = Singleton<ZoneManager>.instance;
                 if (zm == null) return;
 
-                // 1. Expand buffer to 64K
+                // 1. Ensure buffer & m_updatedBlocks are 64K
                 ZoneCustomizer.EnsureExpanded(zm);
 
-                if (s_pendingSidecarBytes == null || s_pendingSidecarBytes.Length == 0)
+                // Read sidecar storage NOW (AfterDeserialize runs after SimulationManager.Data.Deserialize loads m_serializableDataStorage)
+                byte[] sidecarBytes = s_pendingSidecarBytes;
+                SimulationManager sm = Singleton<SimulationManager>.instance;
+                if (sm != null && sm.m_serializableDataStorage != null)
                 {
-                    Log.Info("No extended sidecar data to restore (vanilla save format).");
+                    byte[] freshBytes;
+                    if (sm.m_serializableDataStorage.TryGetValue(SIDECAR_DATA_KEY, out freshBytes))
+                    {
+                        sidecarBytes = freshBytes;
+                        Log.Info(string.Format("Found MoreZoneBlocks sidecar data ({0} bytes) in savegame storage.", freshBytes.Length));
+                    }
+                    else if (sm.m_serializableDataStorage.TryGetValue(SIDECAR_DATA_KEY_128K, out freshBytes))
+                    {
+                        sidecarBytes = freshBytes;
+                        Log.Info(string.Format("Found MoreZoneBlocks 128K sidecar data ({0} bytes) in savegame storage. Backward compatible restore.", freshBytes.Length));
+                    }
+                }
+
+                if (sidecarBytes == null || sidecarBytes.Length == 0)
+                {
+                    ZoneCustomizer.RebuildFreeList(zm.m_blocks);
                     ZoneCustomizer.UpdateBlockCount(zm);
+                    Log.Info(s_loadedLegacy64KFromMainStream
+                        ? string.Format("Legacy unclamped 64K blocks preserved from main stream! Active block count: {0}", zm.m_blockCount)
+                        : string.Format("No extended sidecar data to restore (vanilla save format). Active block count: {0}", zm.m_blockCount));
                     return;
                 }
 
                 int loadedBlocksCount = 0;
                 int loadedMappingsCount = 0;
+                bool skipBlockOverwrite = s_loadedLegacy64KFromMainStream;
 
-                using (MemoryStream ms = new MemoryStream(s_pendingSidecarBytes))
+                using (MemoryStream ms = new MemoryStream(sidecarBytes))
                 using (BinaryReader r = new BinaryReader(ms))
                 {
                     uint magic = r.ReadUInt32();
@@ -367,7 +715,7 @@ namespace MoreZoneBlocks
                         for (int i = 0; i < loadedBlocksCount; i++)
                         {
                             ushort id = r.ReadUInt16();
-                            if (id < blocks.Length)
+                            if (!skipBlockOverwrite && id < blocks.Length)
                             {
                                 blocks[id].m_flags = r.ReadUInt32();
                                 blocks[id].m_buildIndex = r.ReadUInt32();
@@ -433,7 +781,7 @@ namespace MoreZoneBlocks
                             ulong valid = r.ReadUInt64();
                             ulong shared = r.ReadUInt64();
 
-                            if (id32 < (uint)blocks.Length)
+                            if (!skipBlockOverwrite && id32 < (uint)blocks.Length)
                             {
                                 ushort id = (ushort)id32;
                                 blocks[id].m_flags = flags | ZoneBlock.FLAG_CREATED;
@@ -484,20 +832,23 @@ namespace MoreZoneBlocks
                 ZoneCustomizer.RebuildFreeList(zm.m_blocks);
 
                 // 3. Re-insert extended blocks into spatial hash grid m_zoneGrid & m_nextGridBlock
-                // ONLY for blocks 49152..65535 using integer loop counter to prevent ushort wrap-around trap
-                if (s_initializeBlock != null)
+                // ONLY when blocks were restored from sidecar (not already initialized in Deserialize)
+                if (!skipBlockOverwrite)
                 {
-                    for (int blockID = ZoneCustomizer.VANILLA_BLOCK_COUNT; blockID < ZoneCustomizer.EXPANDED_BLOCK_COUNT; blockID++)
+                    if (s_initializeBlock != null)
                     {
-                        if ((zm.m_blocks.m_buffer[blockID].m_flags & ZoneBlock.FLAG_CREATED) != 0)
+                        for (int blockID = ZoneCustomizer.VANILLA_BLOCK_COUNT; blockID < ZoneCustomizer.EXPANDED_BLOCK_COUNT; blockID++)
                         {
-                            s_initializeBlock(zm, (ushort)blockID, ref zm.m_blocks.m_buffer[blockID]);
+                            if ((zm.m_blocks.m_buffer[blockID].m_flags & ZoneBlock.FLAG_CREATED) != 0)
+                            {
+                                s_initializeBlock(zm, (ushort)blockID, ref zm.m_blocks.m_buffer[blockID]);
+                            }
                         }
                     }
-                }
-                else
-                {
-                    Log.Error("s_initializeBlock is null! Cannot re-insert extended blocks into spatial grid.");
+                    else
+                    {
+                        Log.Error("s_initializeBlock is null! Cannot re-insert extended blocks into spatial grid.");
+                    }
                 }
 
                 // 4. Update m_blockCount accurately
@@ -513,6 +864,7 @@ namespace MoreZoneBlocks
             finally
             {
                 s_pendingSidecarBytes = null;
+                s_loadedLegacy64KFromMainStream = false;
             }
         }
     }
