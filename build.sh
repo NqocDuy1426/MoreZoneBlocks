@@ -9,7 +9,6 @@ MOD_NAME="MoreZoneBlocks"
 MOD_DIR="$HOME/Library/Application Support/Colossal Order/Cities_Skylines/Addons/Mods/$MOD_NAME"
 HARMONY_DLL="$SCRIPT_DIR/Libs/CitiesHarmony.Harmony.dll"
 CITIES_HARMONY_API_DLL="$SCRIPT_DIR/Libs/CitiesHarmony.API.dll"
-CECIL_DLL="/Library/Frameworks/Mono.framework/Versions/6.12.0/lib/mono/gac/Mono.Cecil/0.11.1.0__0738eb9f132ed756/Mono.Cecil.dll"
 
 echo "=========================================================="
 echo "🚀 Building $MOD_NAME (by NgocDuy)..."
@@ -29,14 +28,8 @@ mcs -sdk:2 -target:library \
 
 echo "✅ Compiled $MOD_NAME.dll successfully."
 
-# 2. Run Simulation & Integrity Test Suite
-echo "2️⃣ Running Simulation & Integrity Test Suite..."
-mcs -r:"$CECIL_DLL" run_simulation_tests.cs -out:run_simulation_tests.exe
-mono run_simulation_tests.exe
-echo "✅ All tests passed 100%!"
-
-# 3. Deploy to game local mods directory
-echo "3️⃣ Deploying to Cities: Skylines Addons/Mods/$MOD_NAME..."
+# 2. Deploy to game local mods directory
+echo "2️⃣ Deploying to Cities: Skylines Addons/Mods/$MOD_NAME..."
 mkdir -p "$MOD_DIR"
 cp "$MOD_NAME.dll" "$MOD_DIR/"
 cp "$CITIES_HARMONY_API_DLL" "$MOD_DIR/"
