@@ -5,8 +5,8 @@
 	"contentfolder"		"/Users/nqocduy/CS_MoreZoneBlocks/content"
 	"previewfile"		"/Users/nqocduy/CS_MoreZoneBlocks/preview-image.png"
 	"visibility"		"0"
-	"title"		"More Zone Blocks v1.0"
-	"description"		"[h1]🏗️ MORE ZONE BLOCKS v1.0 🏗️[/h1]
+	"title"		"More Zone Blocks v1.0.1"
+	"description"		"[h1]🏗️ MORE ZONE BLOCKS v1.0.1 🏗️[/h1]
 [b]The Definitive 64K Zone Block Limit Breaker for Cities: Skylines[/b]
 [i]Engineered with Two-Stream Vanilla Save Preservation, 64-Block Simulation Pacing, and Universal Stream Armor by NgocDuy[/i]
 
@@ -20,7 +20,7 @@ When you build extensive road networks—especially when using [b]More Nodes/Seg
 [b]The Consequence:[/b]
 New roads lose their zoning grids completely (no colored zoning squares appear), road placement tools freeze, and buildings cannot grow.
 
-[b]More Zone Blocks v1.0[/b] breaks this barrier, safely expanding the internal Zone Block capacity to [b]65,535 blocks (64K)[/b] — giving you [b]+16,383 additional Zone Blocks (+33.3% capacity)[/b]!
+[b]More Zone Blocks v1.0.1[/b] breaks this barrier, safely expanding the internal Zone Block capacity to [b]65,535 blocks (64K)[/b] — giving you [b]+16,383 additional Zone Blocks (+33.3% capacity)[/b]!
 
 [list]
 [*] [b]Vanilla Limit:[/b] 49,152 Zone Blocks
@@ -92,10 +92,14 @@ Tested and fully compatible with the modern modding ecosystem:
 
 [i]Developed with precision and care for the Cities: Skylines community by NgocDuy.[/i]"
 	"changenote"		"[v1.0.1 Hotfix & Stability Update]
-- Fixed save stream desynchronization during deserialization: Added IL transpiler on ZoneManager.Data.Deserialize to clamp reading buffer bound to exactly 49,152 blocks, permanently resolving downstream stream misalignment (WeatherManager tag mismatches, Prop/Tree corruption).
-- Added Universal StreamTagShield for 2-string LoadingProfiler overloads.
-- Added DayNightDeadlockShield with bounded-timeout protection against DayNightProperties loading screen freezes.
-- Added exception armor for BuildingManager.RefreshStyleBuildings to prevent simulation failure from missing workshop assets.
-- Backward Compatibility: Full support for loading saves created with 128K extended formats, safely remapping to 64K.
-- Tested and verified 100% working on large mega-cities!"
+- Fixed missing Zone Blocks on intact zonable roads during save/load cycles:
+  * Hooked DataSerializer.Serialize (Priority.First + 100) and SaveSanitizerDataExtension so the MoreZoneBlocks_Extended sidecar is always saved before SimulationManager writes m_serializableDataStorage (even alongside More Nodes/Segments Beta).
+  * Fixed RAM pointer restoration timing so temporarily masked >= 49,152 segment block pointers are properly restored after saving completes, and incremental masking catches newly created extended blocks on subsequent saves.
+  * Added automatic load-time recovery (RepairMissingZoneBlocks) on LoadGame to regenerate missing Zone Blocks on intact zonable roads while preserving existing blocks and skipping non-zonable roads.
+  * Patched ZoneTool.ApplyFill loop limit from 49,152 to 65,535.
+- Fixed save/load stream synchronization: Added ZoneManager.Data serialize clamping and deserialize stream bounds transpilers with smart 48K/64K auto-detection, preventing downstream manager desynchronization.
+- Added StreamTagShield, DayNightDeadlockShield (bounded essential-scene loading timeouts), and exception armor for BuildingManager.RefreshStyleBuildings.
+- Fixed save-time PathManager.WaitForAllPaths premature 1.5s abort and destructive queue reset: switched to progress-based wait (30s stall / 300s total cap) monitoring queued/calculating state without clearing m_queuedPathCount mid-save, preventing PathUnit stream corruption and transit line collapse.
+- Backward Compatibility: Full support for loading vanilla 48K, 64K, and 128K extended save formats.
+- Tested and verified on large mega-cities."
 }

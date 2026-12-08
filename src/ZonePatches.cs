@@ -17,6 +17,23 @@ namespace MoreZoneBlocks
                 Log.Info("Applying core ZoneManager & Serialization patches...");
 
                 // 1. Serialization lifecycle hooks
+                // Hook outer DataSerializer.Serialize(Stream, Mode, uint, IDataContainer) so sidecar persistence
+                // runs BEFORE SimulationManager.Data.Serialize writes m_serializableDataStorage to disk,
+                // and RAM segment pointers are restored ONLY AFTER NetManager and ZoneManager finish serializing.
+                MethodInfo dataSerialize = typeof(DataSerializer).GetMethod("Serialize",
+                    BindingFlags.Public | BindingFlags.Static, null,
+                    new Type[] { typeof(System.IO.Stream), typeof(DataSerializer.Mode), typeof(uint), typeof(IDataContainer) }, null);
+                MethodInfo dataSerializePrefix = typeof(ZonePatches).GetMethod(nameof(DataSerializer_Serialize_Prefix), BindingFlags.Public | BindingFlags.Static);
+                MethodInfo dataSerializeFinalizer = typeof(ZonePatches).GetMethod(nameof(DataSerializer_Serialize_Finalizer), BindingFlags.Public | BindingFlags.Static);
+                if (dataSerialize != null)
+                {
+                    harmony.Patch(dataSerialize, prefix: new HarmonyMethod(dataSerializePrefix), finalizer: new HarmonyMethod(dataSerializeFinalizer));
+                }
+                else
+                {
+                    Log.Warning("Could not locate DataSerializer.Serialize for outer save wrapper.");
+                }
+
                 MethodInfo simSerialize = typeof(SimulationManager.Data).GetMethod("Serialize", BindingFlags.Public | BindingFlags.Instance);
                 MethodInfo simSerializePrefix = typeof(ZonePatches).GetMethod(nameof(SimulationManager_Data_Serialize_Prefix), BindingFlags.Public | BindingFlags.Static);
                 MethodInfo simSerializeFinalizer = typeof(ZonePatches).GetMethod(nameof(SimulationManager_Data_Serialize_Finalizer), BindingFlags.Public | BindingFlags.Static);
@@ -70,16 +87,39 @@ namespace MoreZoneBlocks
         // SERIALIZATION HOOKS
         // ====================================================================
 
+        [HarmonyPriority(Priority.First + 100)]
+        public static void DataSerializer_Serialize_Prefix(IDataContainer data)
+        {
+            if (data is SimulationManager.Data)
+            {
+                SaveSanitizer.BeginDataSerializerSave();
+            }
+        }
+
+        public static void DataSerializer_Serialize_Finalizer(IDataContainer data)
+        {
+            if (data is SimulationManager.Data)
+            {
+                SaveSanitizer.EndDataSerializerSave();
+            }
+        }
+
+        [HarmonyPriority(Priority.First + 100)]
         public static void SimulationManager_Data_Serialize_Prefix()
         {
-            // Mask segment pointers >= 49152 BEFORE both ZoneManager (runs first) and NetManager (runs later) serialize.
-            SaveSanitizer.SanitizeHighSegmentBlockPointers();
+            // Fallback in case SimulationManager.Data.Serialize is invoked outside DataSerializer.Serialize.
+            // Must sanitize pointers AND persist sidecar BEFORE m_serializableDataStorage is serialized.
+            SaveSanitizer.EnsurePreparedForSave();
         }
 
         public static void SimulationManager_Data_Serialize_Finalizer()
         {
-            // Always unmask segment pointers back in RAM once SimulationManager serialization finishes.
-            SaveSanitizer.RestoreSegmentPointersInRam();
+            // When inside DataSerializer.Serialize, keep pointers masked until NetManager.Data.Serialize completes!
+            // DataSerializer_Serialize_Finalizer will restore RAM pointers once ALL managers finish serializing.
+            if (!SaveSanitizer.IsInsideDataSerializerSave)
+            {
+                SaveSanitizer.EndStandaloneSave();
+            }
         }
 
         public static void NetManager_Data_Serialize_Prefix()
@@ -89,7 +129,12 @@ namespace MoreZoneBlocks
 
         public static void ZoneManager_Data_Serialize_Postfix()
         {
-            SaveSanitizer.PersistSidecarDataOnly();
+            // PersistSidecarDataOnly already runs pre-SimulationManager during DataSerializer.Serialize.
+            // Keep fallback for standalone ZoneManager.Data.Serialize tests.
+            if (!(SaveSanitizer.IsInsideDataSerializerSave && SaveSanitizer.IsSidecarPersistedThisSave))
+            {
+                SaveSanitizer.PersistSidecarDataOnly();
+            }
         }
 
         public static void ZoneManager_Data_Deserialize_Prefix()

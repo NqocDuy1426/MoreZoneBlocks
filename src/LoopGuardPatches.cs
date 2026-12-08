@@ -34,6 +34,7 @@ namespace MoreZoneBlocks
                 // Tool loop guards
                 PatchAllMatching(harmony, typeof(BuildingTool), "GetAllZoneBlocks", transpiler);
                 PatchAllMatching(harmony, typeof(DefaultTool), "RenderOverlay", transpiler);
+                PatchAllMatching(harmony, typeof(ZoneTool), "ApplyFill", transpiler);
                 PatchAllMatching(harmony, typeof(ZoneTool), "ApplyZoning", transpiler);
                 PatchAllMatching(harmony, typeof(ZoneTool), "ApplyBrush", transpiler);
                 PatchAllMatching(harmony, typeof(ZoneTool), "CalculateFillBuffer", transpiler);

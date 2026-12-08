@@ -9,7 +9,7 @@ namespace MoreZoneBlocks
     public sealed class ModInfo : IUserMod
     {
         public const string HARMONY_ID = "com.ngocduy.morezoneblocks";
-        public const string MOD_NAME = "More Zone Blocks v1.0 by NgocDuy";
+        public const string MOD_NAME = "More Zone Blocks v1.0.1 by NgocDuy";
         public const string MOD_DESCRIPTION = "Expands Zone Block capacity from 48K to 64K (65,535 blocks) with Two-Stream Vanilla Save Preservation, 64-block simulation pacing, and Simulation-thread safe GC. By NgocDuy.";
 
         public string Name => MOD_NAME;
@@ -45,6 +45,28 @@ namespace MoreZoneBlocks
 
             Log.Info("Game level loaded. Verifying MoreZoneBlocks expansion state...");
             ZoneCustomizer.EnsureExpanded(ColossalFramework.Singleton<ZoneManager>.instance);
+
+            if (mode == LoadMode.LoadGame)
+            {
+                SimulationManager sm = ColossalFramework.Singleton<SimulationManager>.instance;
+                if (sm != null)
+                {
+                    sm.AddAction(SaveSanitizer.RepairMissingZoneBlocks);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Runs during SimulationManager.Data.Serialize BEFORE m_serializableDataStorage is written
+    /// (both in vanilla and under MoreNodesSegments' Priority.First SimulationManager prefix).
+    /// Ensures MoreZoneBlocks_Extended and masked segment pointers are ready before serialization.
+    /// </summary>
+    public sealed class SaveSanitizerDataExtension : SerializableDataExtensionBase
+    {
+        public override void OnSaveData()
+        {
+            SaveSanitizer.EnsurePreparedForSave();
         }
     }
 

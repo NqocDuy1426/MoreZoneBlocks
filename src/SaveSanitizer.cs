@@ -67,6 +67,18 @@ namespace MoreZoneBlocks
 
         private static List<SegmentBlockMapping> s_maskedSegmentPointers = new List<SegmentBlockMapping>();
         private static bool s_isMasked = false;
+        private static int s_saveNestingDepth = 0;
+        private static bool s_sidecarPersistedThisSave = false;
+
+        public static bool IsInsideDataSerializerSave
+        {
+            get { return s_saveNestingDepth > 0; }
+        }
+
+        public static bool IsSidecarPersistedThisSave
+        {
+            get { return s_sidecarPersistedThisSave; }
+        }
 
         // Pending state during Deserialize
         public static byte[] s_pendingSidecarBytes = null;
@@ -76,8 +88,46 @@ namespace MoreZoneBlocks
         // SAVE WORKFLOW (Sanitization during Save)
         // ====================================================================
 
+        public static void BeginDataSerializerSave()
+        {
+            s_saveNestingDepth++;
+            if (s_saveNestingDepth == 1)
+            {
+                s_sidecarPersistedThisSave = false;
+                EnsurePreparedForSave();
+            }
+        }
+
+        public static void EnsurePreparedForSave()
+        {
+            SanitizeHighSegmentBlockPointers();
+            if (!s_sidecarPersistedThisSave)
+            {
+                PersistSidecarDataOnly();
+            }
+        }
+
+        public static void EndDataSerializerSave()
+        {
+            if (s_saveNestingDepth > 0)
+            {
+                s_saveNestingDepth--;
+            }
+            if (s_saveNestingDepth == 0)
+            {
+                RestoreSegmentPointersInRam();
+                s_sidecarPersistedThisSave = false;
+            }
+        }
+
+        public static void EndStandaloneSave()
+        {
+            RestoreSegmentPointersInRam();
+            s_sidecarPersistedThisSave = false;
+        }
+
         /// <summary>
-        /// Called at SimulationManager.Data.Serialize Prefix (and NetManager.Data.Serialize Prefix fallback):
+        /// Called at DataSerializer.Serialize / SimulationManager.Data.Serialize Prefix (and NetManager.Data.Serialize Prefix):
         /// Masks any NetSegment block pointer >= 49152 to 0 and records it in memory.
         /// Guarantees the vanilla save stream only sees block IDs < 49152 regardless of manager order.
         /// </summary>
@@ -85,18 +135,19 @@ namespace MoreZoneBlocks
         {
             try
             {
-                if (s_isMasked)
+                bool wasAlreadyMasked = s_isMasked;
+                if (!wasAlreadyMasked)
                 {
-                    return;
+                    s_maskedSegmentPointers.Clear();
                 }
 
-                s_maskedSegmentPointers.Clear();
                 NetManager nm = Singleton<NetManager>.instance;
                 if (nm == null || nm.m_segments.m_buffer == null)
                     return;
 
                 NetSegment[] segments = nm.m_segments.m_buffer;
                 int maxSegments = segments.Length;
+                int newlyMasked = 0;
 
                 for (int i = 1; i < maxSegments; i++)
                 {
@@ -109,29 +160,33 @@ namespace MoreZoneBlocks
                     {
                         s_maskedSegmentPointers.Add(new SegmentBlockMapping(segID, 0, segments[i].m_blockStartLeft));
                         segments[i].m_blockStartLeft = 0;
+                        newlyMasked++;
                     }
                     if (segments[i].m_blockStartRight >= ZoneCustomizer.VANILLA_BLOCK_COUNT)
                     {
                         s_maskedSegmentPointers.Add(new SegmentBlockMapping(segID, 1, segments[i].m_blockStartRight));
                         segments[i].m_blockStartRight = 0;
+                        newlyMasked++;
                     }
                     if (segments[i].m_blockEndLeft >= ZoneCustomizer.VANILLA_BLOCK_COUNT)
                     {
                         s_maskedSegmentPointers.Add(new SegmentBlockMapping(segID, 2, segments[i].m_blockEndLeft));
                         segments[i].m_blockEndLeft = 0;
+                        newlyMasked++;
                     }
                     if (segments[i].m_blockEndRight >= ZoneCustomizer.VANILLA_BLOCK_COUNT)
                     {
                         s_maskedSegmentPointers.Add(new SegmentBlockMapping(segID, 3, segments[i].m_blockEndRight));
                         segments[i].m_blockEndRight = 0;
+                        newlyMasked++;
                     }
                 }
 
                 s_isMasked = true;
-                if (s_maskedSegmentPointers.Count > 0)
+                if (newlyMasked > 0)
                 {
-                    Log.Info(string.Format("Sanitized {0} high segment block pointers before Vanilla serialize.",
-                        s_maskedSegmentPointers.Count));
+                    Log.Info(string.Format("Sanitized {0} high segment block pointers before Vanilla serialize (total masked: {1}).",
+                        newlyMasked, s_maskedSegmentPointers.Count));
                 }
             }
             catch (Exception ex)
@@ -141,10 +196,10 @@ namespace MoreZoneBlocks
         }
 
         /// <summary>
-        /// Called at ZoneManager.Data.Serialize Postfix:
+        /// Called BEFORE SimulationManager.Data.Serialize writes m_serializableDataStorage:
         /// Packages extended blocks (>= 49152) and masked segment mappings into sidecar stream.
-        /// Note: RAM pointers stay masked until SimulationManager.Data.Serialize Finalizer restores them
-        /// so NetManager.Data.Serialize (which runs after ZoneManager) also writes masked 0 pointers.
+        /// Note: RAM pointers stay masked until DataSerializer.Serialize Finalizer restores them
+        /// so NetManager.Data.Serialize (which runs after SimulationManager.Data.Serialize) writes masked 0 pointers.
         /// </summary>
         public static void PersistSidecarDataOnly()
         {
@@ -176,6 +231,8 @@ namespace MoreZoneBlocks
                         sm.m_serializableDataStorage.Remove(SIDECAR_DATA_KEY_128K);
                     }
                 }
+
+                s_sidecarPersistedThisSave = true;
             }
             catch (Exception ex)
             {
@@ -866,6 +923,186 @@ namespace MoreZoneBlocks
                 s_pendingSidecarBytes = null;
                 s_loadedLegacy64KFromMainStream = false;
             }
+        }
+
+        // ====================================================================
+        // ZONE BLOCK RECOVERY FOR INTACT ZONABLE ROADS MISSING BLOCKS
+        // ====================================================================
+
+        /// <summary>
+        /// Safely recreates missing ZoneBlock slots on intact zonable RoadAI segments loaded from
+        /// previously affected saves, without overwriting existing blocks or touching unzoned roads.
+        /// Must run on the Simulation thread (scheduled via SimulationManager.AddAction or directly in tests).
+        /// </summary>
+        public static void RepairMissingZoneBlocks()
+        {
+            NetSegment.Flags2 prevZoneGridFlags = NetTool.m_zoneGridFlags;
+            bool flagsOverridden = false;
+
+            try
+            {
+                NetManager nm = Singleton<NetManager>.instance;
+                ZoneManager zm = Singleton<ZoneManager>.instance;
+                if (nm == null || zm == null || nm.m_segments.m_buffer == null || nm.m_nodes.m_buffer == null || zm.m_blocks.m_buffer == null)
+                    return;
+
+                ZoneCustomizer.EnsureExpanded(zm);
+
+                NetSegment[] segments = nm.m_segments.m_buffer;
+                NetNode[] nodes = nm.m_nodes.m_buffer;
+                ZoneBlock[] blocks = zm.m_blocks.m_buffer;
+                List<ushort> newlyCreatedBlocks = new List<ushort>();
+                int repairedSegments = 0;
+
+                for (int i = 1; i < segments.Length; i++)
+                {
+                    if ((int)zm.m_blocks.ItemCount() >= ZoneCustomizer.EXPANDED_LIMIT - 8)
+                    {
+                        Log.Warning("RepairMissingZoneBlocks: Approaching 64K ZoneBlock pool limit; stopping early.");
+                        break;
+                    }
+
+                    NetSegment.Flags flags = segments[i].m_flags;
+                    if ((flags & NetSegment.Flags.Created) == 0)
+                        continue;
+                    if ((flags & (NetSegment.Flags.Deleted | NetSegment.Flags.Collapsed | NetSegment.Flags.Untouchable)) != 0)
+                        continue;
+
+                    NetInfo info = segments[i].Info;
+                    RoadAI roadAI = info != null ? info.m_netAI as RoadAI : null;
+                    if (roadAI == null || !roadAI.m_enableZoning)
+                        continue;
+
+                    NetSegment.Flags2 zoneFlags = segments[i].m_flags2 & NetSegment.Flags2.ZoneBoth;
+                    if (zoneFlags == NetSegment.Flags2.None)
+                        continue;
+
+                    ushort sl = SanitizeExistingBlockPtr(blocks, segments[i].m_blockStartLeft);
+                    ushort sr = SanitizeExistingBlockPtr(blocks, segments[i].m_blockStartRight);
+                    ushort el = SanitizeExistingBlockPtr(blocks, segments[i].m_blockEndLeft);
+                    ushort er = SanitizeExistingBlockPtr(blocks, segments[i].m_blockEndRight);
+
+                    if (sl != segments[i].m_blockStartLeft) segments[i].m_blockStartLeft = sl;
+                    if (sr != segments[i].m_blockStartRight) segments[i].m_blockStartRight = sr;
+                    if (el != segments[i].m_blockEndLeft) segments[i].m_blockEndLeft = el;
+                    if (er != segments[i].m_blockEndRight) segments[i].m_blockEndRight = er;
+
+                    if (sl != 0 && sr != 0 && el != 0 && er != 0)
+                        continue;
+
+                    // Fast path: skip standard short straight segments (<= ~64m) that already have both start blocks
+                    if (sl != 0 && sr != 0 && el == 0 && er == 0)
+                    {
+                        Vector3 p0 = nodes[segments[i].m_startNode].m_position;
+                        Vector3 p1 = nodes[segments[i].m_endNode].m_position;
+                        Vector3 dXZ = p1 - p0;
+                        float sqrLenXZ = dXZ.x * dXZ.x + dXZ.z * dXZ.z;
+                        if (sqrLenXZ <= 63.5f * 63.5f &&
+                            NetSegment.IsStraight(p0, segments[i].m_startDirection, p1, segments[i].m_endDirection))
+                        {
+                            continue;
+                        }
+                    }
+
+                    flagsOverridden = true;
+                    NetTool.m_zoneGridFlags = zoneFlags;
+
+                    if (sl == 0 && sr == 0 && el == 0 && er == 0)
+                    {
+                        roadAI.CreateZoneBlocks((ushort)i, ref segments[i]);
+                        int added = 0;
+                        added += CollectBlock(newlyCreatedBlocks, segments[i].m_blockStartLeft);
+                        added += CollectBlock(newlyCreatedBlocks, segments[i].m_blockStartRight);
+                        added += CollectBlock(newlyCreatedBlocks, segments[i].m_blockEndLeft);
+                        added += CollectBlock(newlyCreatedBlocks, segments[i].m_blockEndRight);
+                        if (added > 0) repairedSegments++;
+                    }
+                    else
+                    {
+                        NetSegment tempSeg = segments[i];
+                        tempSeg.m_blockStartLeft = 0;
+                        tempSeg.m_blockStartRight = 0;
+                        tempSeg.m_blockEndLeft = 0;
+                        tempSeg.m_blockEndRight = 0;
+                        roadAI.CreateZoneBlocks((ushort)i, ref tempSeg);
+
+                        int added = 0;
+                        added += MergeRecoveredSlot(zm, newlyCreatedBlocks, ref segments[i].m_blockStartLeft, tempSeg.m_blockStartLeft);
+                        added += MergeRecoveredSlot(zm, newlyCreatedBlocks, ref segments[i].m_blockStartRight, tempSeg.m_blockStartRight);
+                        added += MergeRecoveredSlot(zm, newlyCreatedBlocks, ref segments[i].m_blockEndLeft, tempSeg.m_blockEndLeft);
+                        added += MergeRecoveredSlot(zm, newlyCreatedBlocks, ref segments[i].m_blockEndRight, tempSeg.m_blockEndRight);
+                        if (added > 0) repairedSegments++;
+                    }
+                }
+
+                if (newlyCreatedBlocks.Count > 0)
+                {
+                    blocks = zm.m_blocks.m_buffer;
+                    for (int k = 0; k < newlyCreatedBlocks.Count; k++)
+                    {
+                        ushort blockID = newlyCreatedBlocks[k];
+                        blocks[blockID].CalculateBlock1(blockID);
+                    }
+                    for (int k = 0; k < newlyCreatedBlocks.Count; k++)
+                    {
+                        ushort blockID = newlyCreatedBlocks[k];
+                        blocks[blockID].CalculateBlock2(blockID);
+                    }
+                    for (int k = 0; k < newlyCreatedBlocks.Count; k++)
+                    {
+                        ushort blockID = newlyCreatedBlocks[k];
+                        blocks[blockID].CalculateBlock3(blockID);
+                        zm.UpdateBlock(blockID);
+                    }
+                    ZoneCustomizer.UpdateBlockCount(zm);
+                    Log.Info(string.Format("Recovered {0} missing ZoneBlocks across {1} intact zonable road segments. Active block count: {2}",
+                        newlyCreatedBlocks.Count, repairedSegments, zm.m_blockCount));
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Exception(ex, "RepairMissingZoneBlocks");
+            }
+            finally
+            {
+                if (flagsOverridden)
+                {
+                    NetTool.m_zoneGridFlags = prevZoneGridFlags;
+                }
+            }
+        }
+
+        private static ushort SanitizeExistingBlockPtr(ZoneBlock[] blocks, ushort blockID)
+        {
+            if (blockID == 0 || blockID >= blocks.Length)
+                return 0;
+            return (blocks[blockID].m_flags & ZoneBlock.FLAG_CREATED) != 0 ? blockID : (ushort)0;
+        }
+
+        private static int CollectBlock(List<ushort> created, ushort blockID)
+        {
+            if (blockID != 0)
+            {
+                created.Add(blockID);
+                return 1;
+            }
+            return 0;
+        }
+
+        private static int MergeRecoveredSlot(ZoneManager zm, List<ushort> created, ref ushort targetSlot, ushort candidateBlock)
+        {
+            if (candidateBlock == 0)
+                return 0;
+
+            if (targetSlot == 0)
+            {
+                targetSlot = candidateBlock;
+                created.Add(candidateBlock);
+                return 1;
+            }
+
+            zm.ReleaseBlock(candidateBlock);
+            return 0;
         }
     }
 }

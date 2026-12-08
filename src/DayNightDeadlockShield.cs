@@ -312,6 +312,9 @@ namespace MoreZoneBlocks
             private static FieldInfo s_fPathfinds;
             private static FieldInfo s_fQueuedPathCount;
             private static FieldInfo s_fBufferLock;
+            private static FieldInfo s_fQueueFirst;
+            private static FieldInfo s_fCalculating;
+            private static FieldInfo s_fTerminated;
 
             [HarmonyPrefix]
             [HarmonyPriority(Priority.First)]
@@ -348,18 +351,60 @@ namespace MoreZoneBlocks
                                     int queued = (int)s_fQueuedPathCount.GetValue(pf);
                                     if (queued > 0)
                                     {
-                                        int waited = 0;
-                                        const int maxWait = 1500;
-                                        while ((int)s_fQueuedPathCount.GetValue(pf) > 0 && waited < maxWait)
+                                        if (s_fQueueFirst == null)
+                                            s_fQueueFirst = typeof(PathFind).GetField("m_queueFirst", BindingFlags.NonPublic | BindingFlags.Instance);
+                                        if (s_fCalculating == null)
+                                            s_fCalculating = typeof(PathFind).GetField("m_calculating", BindingFlags.NonPublic | BindingFlags.Instance);
+                                        if (s_fTerminated == null)
+                                            s_fTerminated = typeof(PathFind).GetField("m_terminated", BindingFlags.NonPublic | BindingFlags.Instance);
+
+                                        // Wait until pathfinding drains; only break on true zero-progress stall.
+                                        // Never zero m_queuedPathCount while workers run (prevents PathUnit stream shift during Save).
+                                        int totalWaited = 0;
+                                        int stalledMs = 0;
+                                        const int maxStallWait = 30000;
+                                        const int maxTotalWait = 300000;
+                                        int lastQueued = (int)s_fQueuedPathCount.GetValue(pf);
+                                        uint lastFirst = s_fQueueFirst != null ? Convert.ToUInt32(s_fQueueFirst.GetValue(pf)) : 0u;
+                                        uint lastCalc = s_fCalculating != null ? Convert.ToUInt32(s_fCalculating.GetValue(pf)) : 0u;
+
+                                        while (totalWaited < maxTotalWait && stalledMs < maxStallWait)
                                         {
+                                            bool terminated = s_fTerminated != null && (bool)s_fTerminated.GetValue(pf);
+                                            int curQueued = (int)s_fQueuedPathCount.GetValue(pf);
+                                            uint curFirst = s_fQueueFirst != null ? Convert.ToUInt32(s_fQueueFirst.GetValue(pf)) : 0u;
+                                            uint curCalc = s_fCalculating != null ? Convert.ToUInt32(s_fCalculating.GetValue(pf)) : 0u;
+                                            if (terminated || (curQueued <= 0 && curFirst == 0 && curCalc == 0))
+                                            {
+                                                break;
+                                            }
                                             System.Threading.Thread.Sleep(20);
-                                            waited += 20;
+                                            totalWaited += 20;
+                                            if (curQueued != lastQueued || curFirst != lastFirst || curCalc != lastCalc)
+                                            {
+                                                stalledMs = 0;
+                                                lastQueued = curQueued;
+                                                lastFirst = curFirst;
+                                                lastCalc = curCalc;
+                                            }
+                                            else
+                                            {
+                                                stalledMs += 20;
+                                            }
                                         }
 
-                                        if ((int)s_fQueuedPathCount.GetValue(pf) > 0)
+                                        int remainQueued = (int)s_fQueuedPathCount.GetValue(pf);
+                                        uint remainFirst = s_fQueueFirst != null ? Convert.ToUInt32(s_fQueueFirst.GetValue(pf)) : 0u;
+                                        uint remainCalc = s_fCalculating != null ? Convert.ToUInt32(s_fCalculating.GetValue(pf)) : 0u;
+                                        if (remainQueued > 0 || remainFirst != 0 || remainCalc != 0)
                                         {
-                                            Log.Warning(string.Format("[DayNightDeadlockShield] PathFind #{0} timed out waiting for paths ({1} paths remain). Releasing lock ✓", i, s_fQueuedPathCount.GetValue(pf)));
-                                            s_fQueuedPathCount.SetValue(pf, 0);
+                                            Log.Warning(string.Format("[DayNightDeadlockShield] PathFind #{0} stalled with no progress for {1}ms (total {2}ms; queued={3}, first={4}, calc={5}). Waking waiters without clearing queue.", i, stalledMs, totalWaited, remainQueued, remainFirst, remainCalc));
+                                            FieldInfo fQueueLock = typeof(PathFind).GetField("m_queueLock", BindingFlags.NonPublic | BindingFlags.Instance);
+                                            object qLock = fQueueLock != null ? fQueueLock.GetValue(pf) : null;
+                                            if (qLock != null)
+                                            {
+                                                lock (qLock) { System.Threading.Monitor.PulseAll(qLock); }
+                                            }
                                             object bLock = s_fBufferLock.GetValue(pf);
                                             if (bLock != null)
                                             {

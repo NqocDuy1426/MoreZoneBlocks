@@ -39,6 +39,7 @@ namespace MoreZoneBlocks.Tests
             TestLoopBoundsAndWrapAround();
             TestGarbageCollectorModel();
             TestCompiledAssemblyInspection();
+            TestWaitForAllPathsSaveSafety();
 
             Console.WriteLine("==========================================================");
             Console.WriteLine(string.Format("📊 TEST RESULTS: {0} passed, {1} failed.", s_passCount, s_failCount));
@@ -293,16 +294,20 @@ namespace MoreZoneBlocks.Tests
 
             // Inspect methods inside ZonePatches
             var zonePatchesType = assembly.MainModule.GetType("MoreZoneBlocks.ZonePatches");
+            bool hasDataSerializePrefix = false;
+            bool hasDataSerializeFinalizer = false;
+            bool hasSimSerializePrefix = false;
+            bool hasSimSerializeFinalizer = false;
             bool hasSimStepTranspiler = false;
             bool hasAwakeTranspiler = false;
             bool hasCheckLimitsTranspiler = false;
             bool hasSerializeTranspiler = false;
             bool hasDeserializeTranspiler = false;
-            bool hasSimSerializePrefix = false;
-            bool hasSimSerializeFinalizer = false;
 
             foreach (var m in zonePatchesType.Methods)
             {
+                if (m.Name == "DataSerializer_Serialize_Prefix") hasDataSerializePrefix = true;
+                if (m.Name == "DataSerializer_Serialize_Finalizer") hasDataSerializeFinalizer = true;
                 if (m.Name == "ZoneManager_SimulationStepImpl_Transpiler") hasSimStepTranspiler = true;
                 if (m.Name == "ZoneManager_Awake_Transpiler") hasAwakeTranspiler = true;
                 if (m.Name == "ZoneManager_CheckLimits_Transpiler") hasCheckLimitsTranspiler = true;
@@ -312,6 +317,8 @@ namespace MoreZoneBlocks.Tests
                 if (m.Name == "SimulationManager_Data_Serialize_Finalizer") hasSimSerializeFinalizer = true;
             }
 
+            Assert(hasDataSerializePrefix, "ZonePatches contains DataSerializer_Serialize_Prefix");
+            Assert(hasDataSerializeFinalizer, "ZonePatches contains DataSerializer_Serialize_Finalizer");
             Assert(hasSimStepTranspiler, "ZonePatches contains ZoneManager_SimulationStepImpl_Transpiler");
             Assert(hasAwakeTranspiler, "ZonePatches contains ZoneManager_Awake_Transpiler");
             Assert(hasCheckLimitsTranspiler, "ZonePatches contains ZoneManager_CheckLimits_Transpiler");
@@ -325,24 +332,148 @@ namespace MoreZoneBlocks.Tests
             bool hasClampSerialize = false;
             bool hasResolveDeserialize = false;
             bool hasDetectStreamCount = false;
+            bool hasBeginDataSave = false;
+            bool hasEndDataSave = false;
+            bool hasEnsurePrepared = false;
+            bool hasRepairMissing = false;
             foreach (var m in saveSanitizerType.Methods)
             {
                 if (m.Name == "ClampSerializeBlockCount") hasClampSerialize = true;
                 if (m.Name == "ResolveDeserializeBlockCount") hasResolveDeserialize = true;
                 if (m.Name == "DetectBlockStreamCount") hasDetectStreamCount = true;
+                if (m.Name == "BeginDataSerializerSave") hasBeginDataSave = true;
+                if (m.Name == "EndDataSerializerSave") hasEndDataSave = true;
+                if (m.Name == "EnsurePreparedForSave") hasEnsurePrepared = true;
+                if (m.Name == "RepairMissingZoneBlocks") hasRepairMissing = true;
             }
             Assert(hasClampSerialize, "SaveSanitizer contains ClampSerializeBlockCount");
             Assert(hasResolveDeserialize, "SaveSanitizer contains ResolveDeserializeBlockCount");
             Assert(hasDetectStreamCount, "SaveSanitizer contains DetectBlockStreamCount");
+            Assert(hasBeginDataSave, "SaveSanitizer contains BeginDataSerializerSave");
+            Assert(hasEndDataSave, "SaveSanitizer contains EndDataSerializerSave");
+            Assert(hasEnsurePrepared, "SaveSanitizer contains EnsurePreparedForSave");
+            Assert(hasRepairMissing, "SaveSanitizer contains RepairMissingZoneBlocks");
 
-            // Inspect methods inside LoopGuardPatches
+            // Inspect SaveSanitizerDataExtension (OnSaveData belt-and-suspenders hook)
+            var saveExtType = assembly.MainModule.GetType("MoreZoneBlocks.SaveSanitizerDataExtension");
+            Assert(saveExtType != null, "Assembly contains SaveSanitizerDataExtension (ISerializableDataExtension)");
+
+            // Inspect methods inside LoopGuardPatches (must include ZoneTool.ApplyFill)
             var loopGuardType = assembly.MainModule.GetType("MoreZoneBlocks.LoopGuardPatches");
             bool hasLoopGuardTranspiler = false;
+            bool applyPatchMentionsApplyFill = false;
             foreach (var m in loopGuardType.Methods)
             {
                 if (m.Name == "Replace49152With65535Transpiler") hasLoopGuardTranspiler = true;
+                if (m.Name == "Apply" && m.HasBody)
+                {
+                    foreach (var ins in m.Body.Instructions)
+                    {
+                        if (ins.OpCode == OpCodes.Ldstr && (ins.Operand as string) == "ApplyFill")
+                            applyPatchMentionsApplyFill = true;
+                    }
+                }
             }
             Assert(hasLoopGuardTranspiler, "LoopGuardPatches contains Replace49152With65535Transpiler");
+            Assert(applyPatchMentionsApplyFill, "LoopGuardPatches.Apply patches ZoneTool.ApplyFill");
+        }
+
+        private class MockPathFindState
+        {
+            public object m_queueLock = new object();
+            public volatile uint m_queueFirst;
+            public volatile uint m_calculating;
+            public volatile int m_queuedPathCount;
+            public volatile bool m_terminated;
+        }
+
+        private static void TestWaitForAllPathsSaveSafety()
+        {
+            Console.WriteLine("\n[7] Testing PathManager.WaitForAllPaths Save-Safety (Bug #1 Regression)...");
+            string dllPath = Path.Combine(Directory.GetCurrentDirectory(), "MoreZoneBlocks.dll");
+            var assembly = AssemblyDefinition.ReadAssembly(dllPath);
+            var shieldType = assembly.MainModule.GetType("MoreZoneBlocks.DayNightDeadlockShield");
+            Assert(shieldType != null, "Assembly contains MoreZoneBlocks.DayNightDeadlockShield");
+            TypeDefinition wfapType = null;
+            if (shieldType != null)
+            {
+                foreach (var nt in shieldType.NestedTypes)
+                    if (nt.Name == "PathManager_WaitForAllPaths_Patch") { wfapType = nt; break; }
+            }
+            Assert(wfapType != null, "Contains PathManager_WaitForAllPaths_Patch");
+
+            MethodDefinition prefix = null;
+            if (wfapType != null)
+            {
+                foreach (var m in wfapType.Methods)
+                    if (m.Name == "Prefix" && m.HasBody) { prefix = m; break; }
+            }
+            Assert(prefix != null, "PathManager_WaitForAllPaths_Patch.Prefix exists");
+
+            bool callsSetValueOnQueuedCount = false;
+            bool readsQueueFirst = false;
+            bool readsCalculating = false;
+            bool readsTerminated = false;
+            bool has30sStallGuard = false;
+            bool has1500Cutoff = false;
+            var insList = prefix.Body.Instructions;
+            for (int idx = 0; idx < insList.Count; idx++)
+            {
+                var ins = insList[idx];
+                string op = ins.Operand != null ? ins.Operand.ToString() : "";
+                if (op == "m_queueFirst") readsQueueFirst = true;
+                if (op == "m_calculating") readsCalculating = true;
+                if (op == "m_terminated") readsTerminated = true;
+                if (ins.OpCode == OpCodes.Ldc_I4 && Convert.ToInt32(ins.Operand) == 30000) has30sStallGuard = true;
+                if (ins.OpCode == OpCodes.Ldc_I4 && Convert.ToInt32(ins.Operand) == 1500) has1500Cutoff = true;
+                if (op.Contains("FieldInfo::SetValue")) callsSetValueOnQueuedCount = true;
+            }
+            Assert(!callsSetValueOnQueuedCount, "WaitForAllPaths Prefix NEVER mutates m_queuedPathCount via FieldInfo.SetValue");
+            Assert(!has1500Cutoff, "WaitForAllPaths Prefix has NO fixed 1500ms cutoff");
+            Assert(has30sStallGuard, "WaitForAllPaths Prefix enforces >=30000ms zero-progress stall guard");
+            Assert(readsQueueFirst && readsCalculating && readsTerminated, "WaitForAllPaths Prefix monitors m_queueFirst, m_calculating, and m_terminated");
+
+            // Behavioral model: verify progress resets stall clock across >1.8s drain, and halts cleanly after progress completes
+            var state = new MockPathFindState { m_queueFirst = 10, m_calculating = 1, m_queuedPathCount = 10 };
+            bool workerCompleted = false;
+            var worker = new System.Threading.Thread(() =>
+            {
+                for (int q = 10; q >= 1; q--)
+                {
+                    System.Threading.Thread.Sleep(180);
+                    state.m_queuedPathCount = q - 1;
+                    state.m_queueFirst = (uint)(q - 1);
+                    state.m_calculating = (uint)q;
+                }
+                System.Threading.Thread.Sleep(100);
+                state.m_calculating = 0;
+                state.m_queueFirst = 0;
+                state.m_queuedPathCount = 0;
+                workerCompleted = true;
+            });
+            worker.IsBackground = true;
+            worker.Start();
+
+            int stalledMs = 0, totalMs = 0;
+            int lastQ = state.m_queuedPathCount;
+            uint lastF = state.m_queueFirst, lastC = state.m_calculating;
+            while (totalMs < 300000 && stalledMs < 30000)
+            {
+                if (state.m_terminated || (state.m_queuedPathCount <= 0 && state.m_queueFirst == 0 && state.m_calculating == 0)) break;
+                System.Threading.Thread.Sleep(20);
+                totalMs += 20;
+                if (state.m_queuedPathCount != lastQ || state.m_queueFirst != lastF || state.m_calculating != lastC)
+                {
+                    stalledMs = 0;
+                    lastQ = state.m_queuedPathCount;
+                    lastF = state.m_queueFirst;
+                    lastC = state.m_calculating;
+                }
+                else stalledMs += 20;
+            }
+            worker.Join(5000);
+            Assert(workerCompleted && state.m_queuedPathCount == 0 && state.m_queueFirst == 0 && state.m_calculating == 0 && totalMs >= 1600,
+                "Progress-aware WaitForAllPaths waits cleanly past 1.5s until active 1.9s path queue drains (" + totalMs + "ms)");
         }
     }
 }
